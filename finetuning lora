@@ -1,0 +1,370 @@
+
+import os
+import json
+import shutil
+
+# --- User settings ---
+dataset_folder = "D:/DataScience/data/realtrain/first_10"
+output_folder = "D:/DataScience/data/realtrain/current_batch"   # temporary folder for training
+start_index = 1                  # starting image (1-based)
+end_index = 10                    # ending image (inclusive)
+
+# --- Prepare output folder ---
+os.makedirs(output_folder, exist_ok=True)
+
+# List and sort all images
+images = [f for f in os.listdir(dataset_folder) if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+images.sort(key=lambda x: int(os.path.splitext(x)[0]))
+
+
+# Select images in the given range
+selected_images = images[start_index-1:end_index]
+
+# Load JSON
+with open(os.path.join(dataset_folder, "all_100.json")) as f:
+    annotations = json.load(f)  # this is a list of dicts
+
+# Filter JSON entries for selected images
+batch_annotations = [entry for entry in annotations if entry["file_name"] in selected_images]
+
+# Copy selected images to output folder
+for img in selected_images:
+    shutil.copy(os.path.join(dataset_folder, img), output_folder)
+
+# Save filtered JSON
+with open(os.path.join(output_folder, "all_100.json"), "w") as f:
+    json.dump(batch_annotations, f, indent=4)
+
+print(f"Prepared images {start_index}-{end_index} for training in {output_folder}")
+
+# --- Training step ---
+# Replace the following line with your actual training function
+# train_model(output_folder)
+
+
+
+
+# %%
+# ============================================================
+# Hybrid LoRA fine-tuning for Realism SDXL
+# (balanced offload + correct dual text encoder conditioning)
+# ============================================================
+import os, json, torch
+from tqdm import tqdm
+from PIL import Image
+from diffusers import DDPMScheduler, StableDiffusionXLPipeline
+from transformers import AutoTokenizer
+from accelerate import dispatch_model
+from peft import LoraConfig, get_peft_model
+import torch.nn.functional as F
+
+# -----------------------------
+# Config - paths
+# -----------------------------
+model_path = "D:/DataScience/realismv3/realism-engine-sdxl-upgraded"
+train_folder = "D:/DataScience/data/realtrain/current_batch"
+caption_file = "D:/DataScience/data/realtrain/current_batch/all_100.json"
+output_dir = "D:/DataScience/realismv3/weight"
+prev_lora_unet = "D:/DataScience/realismv3/previous/lora_finetuned/adapter_model_fixed.safetensors"
+
+os.makedirs(output_dir, exist_ok=True)
+
+# -----------------------------
+# Training config
+# -----------------------------
+resolution = (768, 512)
+batch_size = 1
+num_epochs = 20
+learning_rate = 1e-5
+lora_r = 16
+lora_alpha = 16
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+# %%
+# -----------------------------
+# Load tokenizer + pipeline
+# -----------------------------
+print("Loading tokenizer and pipeline (device_map='balanced') ...")
+tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder="tokenizer", use_fast=True)
+if tokenizer.pad_token is None:
+    if tokenizer.eos_token is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+    else:
+        tokenizer.add_special_tokens({"pad_token": "[PAD]"})
+
+pipe = StableDiffusionXLPipeline.from_pretrained(
+    model_path,
+    torch_dtype=torch.float16,
+    
+    offload_folder="offload",
+    
+)
+pipe.to("cpu")
+
+# Step 2: manually move parts to GPU/CPU as you want
+pipe.unet.to("cuda", dtype=torch.float16)          # ✅ heavy part to GPU
+pipe.vae.to("cpu", dtype=torch.float32)            # ✅ keep light part on CPU
+pipe.text_encoder.to("cpu", dtype=torch.float32)
+pipe.text_encoder_2.to("cpu", dtype=torch.float32)
+
+pipe.enable_attention_slicing()
+pipe.enable_vae_tiling()
+pipe.unet.enable_gradient_checkpointing()
+
+
+
+
+
+print("✅ Tokenizer and pipeline loaded successfully (with memory optimizations).")
+
+# submodules
+unet = pipe.unet
+vae = pipe.vae
+text_encoder = pipe.text_encoder
+text_encoder_2 = getattr(pipe, "text_encoder_2", None)
+image_processor = pipe.image_processor
+
+# device & dtype info
+unet_device = next(unet.parameters()).device
+vae_device = next(vae.parameters()).device
+text_device = next(text_encoder.parameters()).device
+unet_dtype = next(unet.parameters()).dtype
+
+print("Devices:")
+print("  UNet:", unet_device, "dtype:", unet_dtype)
+print("  VAE:", vae_device)
+print("  Text encoder:", text_device)
+if text_encoder_2 is not None:
+    print("  Text encoder 2:", next(text_encoder_2.parameters()).device)
+
+
+print("UNet in_channels:", unet.config.in_channels)
+print("UNet cross_attention_dim:", unet.config.cross_attention_dim)
+print("UNet sample_size:", unet.config.sample_size)
+
+
+
+# %%
+# -----------------------------
+# Apply LoRA
+# -----------------------------
+lora_config = LoraConfig(
+    r=lora_r,
+    lora_alpha=lora_alpha,
+    target_modules=["to_q", "to_k", "to_v"],
+    lora_dropout=0.1,
+    bias="none",
+)
+unet = get_peft_model(unet, lora_config)
+
+unet_device = next(unet.parameters()).device
+print("LoRA applied to UNet. UNet device/dtype:", unet_device, unet_dtype)
+print("Trainable params:", sum(p.numel() for p in unet.parameters() if p.requires_grad))
+
+
+# %%
+# -----------------------------
+# Optimizer & noise scheduler
+# -----------------------------
+optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, unet.parameters()), lr=learning_rate)
+noise_scheduler = DDPMScheduler.from_config(pipe.scheduler.config)
+vae_scale_factor = getattr(vae.config, "scaling_factor", 0.18215)
+
+
+# %%
+# -----------------------------
+# Load dataset
+# -----------------------------
+with open(caption_file, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+train_pairs = []
+for item in data:
+    img_path = os.path.join(train_folder, item["file_name"])
+    if os.path.exists(img_path):
+        train_pairs.append((img_path, item["text"]))
+print(f"Loaded {len(train_pairs)} image-caption pairs")
+
+if len(train_pairs) == 0:
+    raise SystemExit("No training images found.")
+
+
+# %%
+# -----------------------------
+# Preprocess helper
+# -----------------------------
+def preprocess_image_to_pixel_values(pil_img):
+    out = image_processor.preprocess(pil_img)
+    if isinstance(out, dict):
+        pixel_values = out.get("pixel_values", None)
+        if pixel_values is None:
+            pixel_values = next(iter(out.values()))
+    else:
+        pixel_values = out
+    return pixel_values
+
+
+# %%
+
+# -----------------------------
+# Training loop
+# -----------------------------
+max_len = getattr(tokenizer, "model_max_length", 77)
+
+for epoch in range(num_epochs):
+    print(f"\n=== Epoch {epoch+1}/{num_epochs} ===")
+
+    for i, (img_path, caption) in enumerate(tqdm(train_pairs, desc=f"Epoch {epoch+1}", leave=True)):
+
+        # 1. Load + preprocess image
+        pil = Image.open(img_path).convert("RGB").resize(resolution)
+        pixel_values = preprocess_image_to_pixel_values(pil)
+        pixel_values = pixel_values.to(device=vae_device, dtype=next(vae.parameters()).dtype)
+
+
+        # 2. Encode to latents (no grad)
+        with torch.no_grad():
+            vae_output = vae.encode(pixel_values)
+            if hasattr(vae_output, "latent_dist"):
+                latents = vae_output.latent_dist.sample()
+            elif isinstance(vae_output, tuple) and len(vae_output) > 0:
+                latents = vae_output[0]
+            else:
+                latents = vae_output
+        latents = latents * vae_scale_factor
+        latents = latents.to(unet_device).to(unet_dtype)
+
+        # 3. Add noise
+        noise = torch.randn_like(latents).to(unet_device)
+        timesteps = torch.randint(
+            0, noise_scheduler.config.num_train_timesteps, (latents.shape[0],), device=unet_device
+        ).long()
+        noisy_latents = noise_scheduler.add_noise(latents, noise, timesteps)
+
+        # 4. Text encodings
+        tokenized = tokenizer(
+            caption,
+            padding="max_length",
+            truncation=True,
+            max_length=max_len,
+            return_tensors="pt",
+        )
+        tokenized = {k: v.to(text_device) for k, v in tokenized.items()}
+
+        
+        # -----------------------------
+        # Dual Text Encoder Handling for SDXL
+        # -----------------------------
+        with torch.no_grad():
+            # --- First text encoder ---
+            text_out1 = text_encoder(**tokenized)
+            hidden_1 = getattr(text_out1, "last_hidden_state", None)
+            pooled_1 = getattr(text_out1, "pooler_output", None)
+
+            if hidden_1 is None and isinstance(text_out1, tuple):
+                hidden_1 = text_out1[0]
+            if pooled_1 is None and isinstance(text_out1, tuple) and len(text_out1) > 1:
+                pooled_1 = text_out1[1]
+
+            # --- Second text encoder ---
+            hidden_2, pooled_2 = None, None
+            if text_encoder_2 is not None:
+                text_out2 = text_encoder_2(**tokenized)
+                hidden_2 = getattr(text_out2, "last_hidden_state", None)
+                pooled_2 = (
+                    getattr(text_out2, "pooler_output", None)
+                    or getattr(text_out2, "text_embeds", None)
+                )
+
+                if hidden_2 is None and isinstance(text_out2, tuple):
+                    hidden_2 = text_out2[0]
+                if pooled_2 is None and isinstance(text_out2, tuple) and len(text_out2) > 1:
+                    pooled_2 = text_out2[1]
+
+                if pooled_2 is None:
+                    raise RuntimeError("Couldn't find text_encoder_2 pooled output")
+            
+        
+            
+            # --- Use only SDXL (second text encoder) embeddings ---
+            encoder_hidden_states = torch.cat([hidden_1, hidden_2], dim=-1)
+            pooled_embeds = pooled_2
+
+            
+            
+        # --- Move to UNet device/dtype ---
+        encoder_hidden_states = encoder_hidden_states.to(unet_device).to(unet_dtype)
+        if pooled_embeds is not None:
+            pooled_embeds = pooled_embeds.to(unet_device).to(unet_dtype)
+
+        # 5. Forward + Loss
+        unet.train()
+        optimizer.zero_grad()
+
+        # prepare additional conditioning dict (for SDXL)
+        original_size = (resolution)
+        target_size = (resolution)
+        crop_coords = (0, 0)
+        time_ids = torch.tensor([*original_size, *crop_coords, *target_size], dtype=torch.float32, device=pooled_embeds.device)
+        time_ids = time_ids.unsqueeze(0).repeat(pooled_embeds.shape[0], 1)
+        added_cond = {"text_embeds": pooled_embeds, "time_ids": time_ids}
+
+
+
+        pred = unet(
+            noisy_latents,
+            timesteps,
+            encoder_hidden_states=encoder_hidden_states,
+            added_cond_kwargs=added_cond,
+        ).sample
+
+        loss = F.mse_loss(pred, noise)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(filter(lambda p: p.requires_grad, unet.parameters()), 1.0)
+        optimizer.step()
+
+        tqdm.write(f"Step {i+1}/{len(train_pairs)} | Loss: {loss.item():.4f}")
+
+    print(f"Epoch {epoch+1} finished.")
+
+
+
+# %%
+# -----------------------------
+# Save LoRA fine-tuned weights
+# -----------------------------
+print("\n💾 Saving LoRA fine-tuned weights...")
+
+lora_save_dir = os.path.join(output_dir, "lora_finetuned")
+os.makedirs(lora_save_dir, exist_ok=True)
+
+# Save only the LoRA adapter parameters
+unet.save_pretrained(lora_save_dir, safe_serialization=True)
+
+print(f"✅ LoRA weights saved at: {lora_save_dir}")
+
+
+# %%
+
+from safetensors.torch import load_file, save_file
+
+old_path = "D:/DataScience/realismv3/weight/lora_finetuned/adapter_model.safetensors"
+new_path = "D:/DataScience/realismv3/weight/lora_finetuned/adapter_model_fixed.safetensors"
+
+state = load_file(old_path)
+fixed_state = {}
+
+for k, v in state.items():
+    if k.startswith("base_model.model."):
+        new_k = k.replace("base_model.model.", "unet.")
+    else:
+        new_k = k
+    fixed_state[new_k] = v
+
+save_file(fixed_state, new_path)
+print(f"✅ Fixed LoRA saved at {new_path}")
+
+# %%
+# --- Clean up after training ---
+shutil.rmtree(output_folder)
+print(f"{output_folder} deleted after training.")
